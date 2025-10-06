@@ -1,0 +1,1043 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Office Runner — FIRED!</title>
+  <style>
+    :root {
+      --bg: #0e0f12;
+      --ui: #1b1e24;
+      --ink: #e7ecf3;
+      --accent: #4de0ff;
+    }
+    html, body { height: 100%; }
+    body {
+      margin: 0; background: var(--bg); color: var(--ink);
+      display: grid; place-items: center; font-family: system-ui, -apple-system, Segoe UI, Roboto, "Noto Sans", Ubuntu, Cantarell, Arial, sans-serif;
+    }
+    .wrap { width: min(100vw, 1100px); }
+    header {
+      display:flex; gap:12px; align-items:center; justify-content:space-between; padding:10px 12px; background: var(--ui); border:1px solid #2a2e36; border-radius:12px 12px 0 0;
+    }
+    header h1{ font-size:16px; margin:0; letter-spacing:0.5px; color:#b9c3d6; }
+    .controls{ display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+    .btn { appearance:none; border:1px solid #2a2e36; background:#16191f; color:#cfe3ff; padding:8px 12px; border-radius:10px; cursor:pointer; font-weight:600; font-size:13px; }
+    .btn:active{ transform: translateY(1px); }
+    .hint { font-size:12px; opacity:.8 }
+
+    .board { background:#0b0c10; border:1px solid #2a2e36; border-top: none; border-radius:0 0 12px 12px; overflow:hidden; }
+
+    canvas { width: 100%; height: auto; display:block; image-rendering: pixelated; image-rendering: crisp-edges; }
+
+    footer { max-width: 1100px; margin: 10px auto; color:#9fb2c8; font-size:13px; opacity:.9 }
+    kbd{background:#222833;border:1px solid #2f3643;border-bottom-width:2px;padding:2px 6px;border-radius:6px;color:#dfe9ff}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Office Runner — <span style="color:#ffd166">FIRED!</span></h1>
+      <div class="controls">
+        <button class="btn" id="playPause">▶︎ Play</button>
+        <button class="btn" id="mute">🔈 Sound</button>
+        <button class="btn" id="restart">↺ Restart</button>
+        <span class="hint">Керування: <kbd>◄</kbd> <kbd>►</kbd> рух • <kbd>Space</kbd> — вигук/розвіяти працівника</span>
+      </div>
+    </header>
+    <div class="board">
+      <canvas id="game" width="960" height="540" aria-label="Office Runner game"></canvas>
+    </div>
+    <footer>
+      Порада: якщо звук не грає, натисніть <b>Play</b> або будь-яку клавішу — браузери вимагають взаємодію для відтворення аудіо.
+    </footer>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // --- Pixel grid settings
+  const W = canvas.width, H = canvas.height;
+  const GROUND_Y = H - 96; // ground line
+
+  // --- Game state
+  const state = {
+    running: false,
+    muted: false,
+    time: 0,
+    dt: 0,
+    last: 0,
+    speed: 120, // world scroll px/sec
+    score: 0,
+    high: 0,
+    enemies: [],
+    particles: [],
+    keys: new Set(),
+    phraseTimer: 0,
+    phrase: '',
+    boss: null, // boss enemy
+    bossSpawnTimer: 0,
+    bossSpawnInterval: 30, // spawn boss every 30 seconds
+  };
+
+  // --- RNG helper (deterministic-ish)
+  let seed = 1337;
+  function rand(){
+    // xorshift32
+    seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) / 4294967296;
+  }
+
+  // --- Hero
+  const hero = {
+    x: 160,
+    y: 0,
+    vx: 0,
+    w: 48,
+    h: 68,
+    onGround: true,
+    color: '#ffd166',
+    facing: 1,
+    anim: 0,
+  };
+  hero.y = GROUND_Y - hero.h;
+
+  // --- Input
+  const KEYS = { LEFT: 'ArrowLeft', RIGHT: 'ArrowRight', SPACE: ' ' };
+  window.addEventListener('keydown', (e) => {
+    if (e.key === ' ') e.preventDefault();
+    state.keys.add(e.key);
+    wakeAudio();
+  });
+  window.addEventListener('keyup', (e) => state.keys.delete(e.key));
+
+  // --- UI buttons
+  const playBtn = document.getElementById('playPause');
+  const muteBtn = document.getElementById('mute');
+  const restartBtn = document.getElementById('restart');
+  playBtn.onclick = () => toggleRun();
+  muteBtn.onclick = () => { audio.toggleMute(); renderHUD(); };
+  restartBtn.onclick = () => restart();
+
+  // --- Audio (WebAudio chiptune-style)
+  const audio = (() => {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const master = ctx.createGain(); master.gain.value = 0.8; master.connect(ctx.destination);
+    const musicGain = ctx.createGain(); musicGain.gain.value = 0.25; musicGain.connect(master);
+    const sfxGain = ctx.createGain(); sfxGain.gain.value = 0.9; sfxGain.connect(master);
+    let muted = false;
+
+    function resume(){ if (ctx.state !== 'running') return ctx.resume(); }
+    function toggleMute(){ muted = !muted; master.gain.value = muted ? 0 : 0.8; state.muted = muted; }
+
+    // Simple square wave music loop scheduler
+    let musicNodes = [];
+    function musicOn(){
+      stopMusic();
+      const bpm = 108; // relaxed pixel office groove
+      const spb = 60 / bpm;
+      const start = ctx.currentTime + 0.05;
+      const bars = 4; // loop length
+      const beatsPerBar = 4;
+      const totalBeats = bars * beatsPerBar;
+      const scale = [0,2,3,5,7,10]; // minor-ish
+      const root = 62; // D
+
+      function noteToFreq(n){ return 440 * Math.pow(2, (n - 69)/12); }
+      function tone(at, midi, dur=spb*0.9, vol=0.12){
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        // faux square via rich triangle + clip
+        o.type = 'square';
+        o.frequency.value = noteToFreq(midi);
+        g.gain.setValueAtTime(0, at);
+        g.gain.linearRampToValueAtTime(vol, at + 0.01);
+        g.gain.setTargetAtTime(0.0001, at + dur*0.6, 0.05);
+        o.connect(g).connect(musicGain);
+        o.start(at); o.stop(at + dur + 0.2);
+        musicNodes.push(o, g);
+      }
+      function bass(at, midiRoot){ tone(at, midiRoot - 12, spb*0.95, 0.16); }
+
+      for (let i=0;i<totalBeats;i++){
+        const t = start + i*spb;
+        const step = scale[i % scale.length];
+        const rootStep = [0,0,5,3][Math.floor(i/4)%4]; // simple chord loop: i, i, v, iv
+        const lead = root + rootStep + step;
+        tone(t, lead + (i%8<4?12:24), spb*0.8, 0.09);
+        if (i%2===0) bass(t, root + rootStep);
+      }
+      // schedule loop restart
+      const loopLen = totalBeats * spb;
+      const loopInt = setInterval(() => musicOn(), loopLen*1000);
+      musicNodes.push({stop:()=>clearInterval(loopInt)});
+    }
+    function stopMusic(){
+      while (musicNodes.length){ const n = musicNodes.pop(); try{ n.stop && n.stop(); }catch{} }
+    }
+
+    // SFX: shout + evaporate
+    function burstNoise(at, duration=0.15, startFreq=600){
+      const o = ctx.createOscillator(); o.type='square';
+      const g = ctx.createGain();
+      o.connect(g).connect(sfxGain);
+      o.frequency.setValueAtTime(startFreq, at);
+      o.frequency.exponentialRampToValueAtTime(90, at + duration);
+      g.gain.setValueAtTime(0.0001, at);
+      g.gain.exponentialRampToValueAtTime(0.6, at + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, at + duration);
+      o.start(at); o.stop(at + duration + 0.02);
+    }
+    function sparkle(at){
+      const o = ctx.createOscillator(); o.type='triangle';
+      const g = ctx.createGain(); o.connect(g).connect(sfxGain);
+      o.frequency.setValueAtTime(880, at);
+      o.frequency.exponentialRampToValueAtTime(1600, at + 0.12);
+      g.gain.setValueAtTime(0.0001, at);
+      g.gain.exponentialRampToValueAtTime(0.5, at + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, at + 0.25);
+      o.start(at); o.stop(at + 0.3);
+    }
+
+    return {ctx, resume, toggleMute, musicOn, stopMusic, burstNoise, sparkle, musicGain, sfxGain};
+  })();
+
+  function wakeAudio(){ audio.resume(); }
+
+  // --- World helpers
+  function spawnEnemy(x){
+    const h = 58 + Math.floor(rand()*12);
+    const workerType = Math.floor(rand() * 3);
+    const suitColors = ['#2d3748', '#4a5568', '#1a202c'];
+    const tieColors = ['#e53e3e', '#3182ce', '#38a169'];
+    const hairColors = ['#2d3748', '#8b4513', '#654321'];
+    
+    state.enemies.push({ 
+      x, 
+      y: GROUND_Y - h, 
+      w: 40, 
+      h, 
+      dead: false, 
+      alpha: 1, 
+      suit: suitColors[workerType],
+      tie: tieColors[workerType],
+      hair: hairColors[workerType],
+      type: workerType,
+      accessories: workerType === 0 ? 'glasses' : workerType === 1 ? 'mustache' : 'beard'
+    });
+  }
+  
+  function spawnBoss(x){
+    const h = 120; // 3x bigger than normal workers
+    state.boss = {
+      x,
+      y: GROUND_Y - h,
+      w: 120, // 3x width
+      h,
+      dead: false,
+      alpha: 1,
+      health: 5, // requires 5 hits
+      maxHealth: 5,
+      name: 'ANDY',
+      isBoss: true
+    };
+  }
+
+  function restart(){
+    state.time = 0; state.last = performance.now(); state.dt = 0; state.speed = 120; state.score = 0;
+    state.enemies = []; state.particles = []; state.phraseTimer = 0; state.phrase = '';
+    state.boss = null; state.bossSpawnTimer = 0;
+    for (let i=0;i<6;i++){ spawnEnemy(500 + i*280 + Math.floor(rand()*120)); }
+    state.running = true; playBtn.textContent = '⏸ Pause';
+    audio.musicOn();
+    loop(state.last);
+  }
+
+  function toggleRun(){
+    state.running = !state.running;
+    if (state.running){ playBtn.textContent = '⏸ Pause'; audio.musicOn(); loop(performance.now()); }
+    else { playBtn.textContent = '▶︎ Play'; audio.stopMusic(); }
+  }
+
+  // --- Physics & game loop
+  function loop(t){
+    if (!state.running) return;
+    state.dt = Math.min(1/30, (t - state.last)/1000); // clamp dt for stability
+    state.last = t;
+    update(state.dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  function update(dt){
+    state.time += dt; state.score += dt * (state.speed*0.25);
+    if (state.score > state.high) state.high = state.score;
+
+    // Gradually increase speed (faster acceleration)
+    state.speed += dt * 4.5;
+
+    // Move hero
+    hero.vx = 0;
+    if (state.keys.has(KEYS.LEFT)) { hero.vx = -140; hero.facing = -1; }
+    if (state.keys.has(KEYS.RIGHT)) { hero.vx = 180; hero.facing = 1; }
+    hero.x += hero.vx * dt;
+    hero.x = Math.max(60, Math.min(hero.x, W-80));
+
+    // Shout mechanic
+    if (state.keys.has(KEYS.SPACE)) { doShout(); state.keys.delete(KEYS.SPACE); }
+
+    // Enemies move left with world speed; block hero if colliding and not dead
+    for (const e of state.enemies){
+      e.x -= state.speed * dt;
+      if (!e.dead && rectsOverlap(hero, e)){
+        // block: push hero left slightly
+        if (hero.x + hero.w > e.x) hero.x = e.x - hero.w - 1;
+      }
+    }
+    
+    // Boss movement and collision
+    if (state.boss && !state.boss.dead) {
+      state.boss.x -= state.speed * dt;
+      if (rectsOverlap(hero, state.boss)) {
+        // block: push hero left slightly
+        if (hero.x + hero.w > state.boss.x) hero.x = state.boss.x - hero.w - 1;
+      }
+      // Remove boss if off-screen
+      if (state.boss.x + state.boss.w < -50) {
+        state.boss = null;
+      }
+    }
+    
+    // Boss spawning logic
+    if (!state.boss) {
+      state.bossSpawnTimer += dt;
+      if (state.bossSpawnTimer >= state.bossSpawnInterval) {
+        const spawnX = W + 100;
+        spawnBoss(spawnX);
+        state.bossSpawnTimer = 0;
+      }
+    }
+    
+    // Cull off-screen & spawn new enemies
+    while (state.enemies.length && state.enemies[0].x + state.enemies[0].w < -50) state.enemies.shift();
+    if (state.enemies.length < 7){
+      const lastX = state.enemies.length ? state.enemies[state.enemies.length-1].x : 600;
+      spawnEnemy(lastX + 220 + Math.floor(rand()*180));
+    }
+
+    // Particles update
+    for (const p of state.particles){
+      p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 40*dt; p.a = Math.max(0, p.life/p.max);
+    }
+    state.particles = state.particles.filter(p=>p.life>0);
+
+    // phrase timer
+    if (state.phraseTimer>0) state.phraseTimer -= dt; else state.phrase='';
+  }
+
+  function rectsOverlap(a,b){ return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+
+  function doShout(){
+    const now = audio.ctx.currentTime;
+    audio.burstNoise(now);
+    // Choose phrase: mostly FIRED, sometimes BURN HARD
+    const phrase = rand() < 0.25 ? 'BURN HARD' : 'FIRED';
+    state.phrase = phrase; state.phraseTimer = 0.9;
+
+    // Check boss first (priority target)
+    if (state.boss && !state.boss.dead) {
+      const dx = state.boss.x - (hero.x + hero.w);
+      if (dx >= -6 && dx < 120 && Math.abs(hero.y - state.boss.y) < 60) {
+        // Hit boss
+        state.boss.health--;
+        audio.sparkle(now + 0.05);
+        
+        // Boss hit particles
+        for (let i=0;i<15;i++){
+          state.particles.push({
+            x: state.boss.x + state.boss.w/2,
+            y: state.boss.y + state.boss.h/2,
+            vx: (rand()*2-1) * 200,
+            vy: (-80 - rand()*140),
+            life: 0.8 + rand()*0.4,
+            max: 1.0,
+            a: 1,
+            col: `hsl(${30+rand()*30} 90% ${70+rand()*20}%)`
+          });
+        }
+        
+        if (state.boss.health <= 0) {
+          state.boss.dead = true;
+          // Boss death particles
+          for (let i=0;i<50;i++){
+            state.particles.push({
+              x: state.boss.x + state.boss.w/2,
+              y: state.boss.y + state.boss.h/2,
+              vx: (rand()*2-1) * 300,
+              vy: (-100 - rand()*200),
+              life: 1.0 + rand()*0.5,
+              max: 1.2,
+              a: 1,
+              col: `hsl(${40+rand()*40} 95% ${80+rand()*15}%)`
+            });
+          }
+        }
+        return;
+      }
+    }
+
+    // evaporate enemy in front (closest colliding/blocking)
+    let target = null; let minDx = Infinity;
+    for (const e of state.enemies){
+      const dx = e.x - (hero.x + hero.w);
+      if (!e.dead && dx >= -6 && dx < 80 && Math.abs(hero.y - e.y) < 40){
+        if (dx < minDx){ minDx = dx; target = e; }
+      }
+    }
+    if (target){
+      target.dead = true;
+      audio.sparkle(now + 0.05);
+      // particles
+      for (let i=0;i<28;i++){
+        state.particles.push({
+          x: target.x + target.w/2,
+          y: target.y + target.h/2,
+          vx: (rand()*2-1) * 160,
+          vy: (-60 - rand()*120),
+          life: 0.6 + rand()*0.4,
+          max: 0.8,
+          a: 1,
+          col: `hsl(${20+rand()*20} 90% ${60+rand()*20}%)`
+        });
+      }
+    }
+  }
+
+  // --- Drawing
+  function draw(){
+    // clear
+    ctx.fillStyle = '#0a0b0e';
+    ctx.fillRect(0,0,W,H);
+
+    drawParallax();
+    drawGround();
+
+    // hero
+    drawHero();
+
+    // enemies
+    for (const e of state.enemies){
+      if (e.dead){
+        // fade silhouette
+        ctx.globalAlpha = 0.25;
+        ctx.fillStyle = '#2b2f3a';
+        ctx.fillRect(e.x, e.y, e.w, e.h);
+        ctx.globalAlpha = 1;
+      } else {
+        drawWorker(e);
+      }
+    }
+    
+    // boss
+    if (state.boss && !state.boss.dead) {
+      drawBoss(state.boss);
+    }
+
+    // particles
+    for (const p of state.particles){
+      ctx.globalAlpha = p.a;
+      ctx.fillStyle = p.col;
+      ctx.fillRect(p.x|0, p.y|0, 3,3);
+    }
+    ctx.globalAlpha = 1;
+
+    // speech bubble
+    if (state.phrase){ drawSpeechBubble(hero.x + hero.w/2, hero.y - 14, state.phrase); }
+
+    // HUD
+    renderHUD();
+  }
+
+  function drawGround(){
+    // floor
+    ctx.fillStyle = '#141922';
+    ctx.fillRect(0, GROUND_Y, W, H-GROUND_Y);
+    // stripes - move faster over time
+    const speedMultiplier = Math.min(3.0, 1.0 + state.time * 0.1); // increases up to 3x speed
+    const t = state.time * state.speed * 0.2 * speedMultiplier;
+    for (let x = -((t%40)|0); x < W; x += 40){
+      ctx.fillStyle = '#1b2130';
+      ctx.fillRect(x, GROUND_Y-6, 26, 3);
+    }
+  }
+
+  function drawParallax(){
+    const t = state.time * state.speed;
+    
+    // Sky gradient
+    drawSkyGradient();
+    
+    // Layer 1: Far background - city skyline
+    drawCitySkyline(t * 0.05);
+    
+    // Layer 2: Office windows (far)
+    drawOfficeWindows(t * 0.1, 0.3);
+    
+    // Layer 3: Office cubicles (mid-far)
+    drawOfficeCubicles(t * 0.2, 0.6);
+    
+    // Layer 4: Desks and computers (mid)
+    drawDesksAndComputers(t * 0.4, 0.8);
+    
+    // Layer 5: Office furniture (near)
+    drawOfficeFurniture(t * 0.6, 0.9);
+  }
+  
+  function drawSkyGradient(){
+    const gradient = ctx.createLinearGradient(0, 0, 0, H);
+    gradient.addColorStop(0, '#1a1f2e');
+    gradient.addColorStop(0.3, '#2d3748');
+    gradient.addColorStop(1, '#4a5568');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, W, H);
+  }
+  
+  function drawCitySkyline(offset){
+    ctx.fillStyle = '#0f1419';
+    const buildingHeights = [80, 120, 60, 100, 90, 70, 110, 85];
+    let x = -((offset % 200)|0);
+    for (let i = 0; i < 8; i++) {
+      const height = buildingHeights[i % buildingHeights.length];
+      ctx.fillRect(x, H - height, 25, height);
+      // Windows
+      ctx.fillStyle = '#2a3441';
+      for (let wy = H - height + 10; wy < H - 10; wy += 15) {
+        for (let wx = x + 3; wx < x + 22; wx += 8) {
+          if (Math.random() > 0.3) ctx.fillRect(wx, wy, 4, 8);
+        }
+      }
+      ctx.fillStyle = '#0f1419';
+      x += 25;
+    }
+  }
+  
+  function drawOfficeWindows(offset, alpha){
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = '#1e2a3a';
+    const windowWidth = 40;
+    const windowHeight = 60;
+    let x = -((offset % (windowWidth + 20))|0);
+    
+    while (x < W) {
+      // Window frame
+      ctx.fillRect(x, H - 200, windowWidth, windowHeight);
+      // Window panes
+      ctx.fillStyle = '#2a3f5f';
+      ctx.fillRect(x + 2, H - 198, windowWidth - 4, windowHeight - 4);
+      // Window reflection
+      ctx.fillStyle = '#4a6b8a';
+      ctx.fillRect(x + 2, H - 198, windowWidth - 4, 8);
+      
+      ctx.fillStyle = '#1e2a3a';
+      x += windowWidth + 20;
+    }
+    ctx.globalAlpha = 1;
+  }
+  
+  function drawOfficeCubicles(offset, alpha){
+    ctx.globalAlpha = alpha;
+    const cubicleWidth = 80;
+    const cubicleHeight = 100;
+    let x = -((offset % (cubicleWidth + 10))|0);
+    
+    while (x < W) {
+      // Cubicle wall
+      ctx.fillStyle = '#2d3748';
+      ctx.fillRect(x, H - 150, cubicleWidth, cubicleHeight);
+      
+      // Computer monitor
+      ctx.fillStyle = '#1a202c';
+      ctx.fillRect(x + 10, H - 140, 20, 15);
+      ctx.fillStyle = '#0f1419';
+      ctx.fillRect(x + 12, H - 138, 16, 11);
+      
+      // Desk
+      ctx.fillStyle = '#4a5568';
+      ctx.fillRect(x + 5, H - 120, cubicleWidth - 10, 8);
+      
+      // Chair
+      ctx.fillStyle = '#2d3748';
+      ctx.fillRect(x + 15, H - 110, 12, 20);
+      
+      x += cubicleWidth + 10;
+    }
+    ctx.globalAlpha = 1;
+  }
+  
+  function drawDesksAndComputers(offset, alpha){
+    ctx.globalAlpha = alpha;
+    const deskWidth = 60;
+    let x = -((offset % (deskWidth + 15))|0);
+    
+    while (x < W) {
+      // Desk
+      ctx.fillStyle = '#4a5568';
+      ctx.fillRect(x, H - 80, deskWidth, 6);
+      
+      // Computer setup
+      ctx.fillStyle = '#2d3748';
+      ctx.fillRect(x + 8, H - 90, 15, 12); // monitor
+      ctx.fillStyle = '#1a202c';
+      ctx.fillRect(x + 10, H - 88, 11, 8); // screen
+      
+      // Keyboard
+      ctx.fillStyle = '#2d3748';
+      ctx.fillRect(x + 12, H - 75, 20, 4);
+      
+      // Mouse
+      ctx.fillStyle = '#1a202c';
+      ctx.fillRect(x + 35, H - 75, 6, 4);
+      
+      x += deskWidth + 15;
+    }
+    ctx.globalAlpha = 1;
+  }
+  
+  function drawOfficeFurniture(offset, alpha){
+    ctx.globalAlpha = alpha;
+    const furnitureWidth = 40;
+    let x = -((offset % (furnitureWidth + 20))|0);
+    
+    while (x < W) {
+      // Filing cabinet
+      ctx.fillStyle = '#2d3748';
+      ctx.fillRect(x, H - 60, 12, 40);
+      ctx.fillStyle = '#4a5568';
+      ctx.fillRect(x + 1, H - 58, 10, 8);
+      ctx.fillRect(x + 1, H - 48, 10, 8);
+      ctx.fillRect(x + 1, H - 38, 10, 8);
+      
+      // Plant
+      ctx.fillStyle = '#2d5a27';
+      ctx.fillRect(x + 20, H - 45, 8, 25);
+      ctx.fillStyle = '#4a7c59';
+      ctx.fillRect(x + 18, H - 50, 12, 8);
+      
+      x += furnitureWidth + 20;
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawRepeatingRects(color, y, h, w, gap, offset){
+    ctx.fillStyle = color;
+    const total = w + gap;
+    const start = -((offset % total)|0);
+    for (let x = start; x < W; x += total){ ctx.fillRect(x, y, w, h); }
+  }
+
+  function drawHero(){
+    const {x,y,w,h} = hero;
+    
+    // Enhanced shadow with blur effect
+    ctx.fillStyle = 'rgba(0,0,0,0.4)'; 
+    ctx.fillRect(x+3, y+h-3, w, 8);
+    ctx.fillStyle = 'rgba(0,0,0,0.2)'; 
+    ctx.fillRect(x+2, y+h-2, w+2, 6);
+    
+    // Step animation for walking
+    hero.anim += state.dt * Math.max(4, state.speed/50);
+    const step = Math.sin(hero.anim) * 4;
+    const armSwing = Math.sin(hero.anim * 1.5) * 3;
+    
+    // Body (suit) - bigger
+    ctx.fillStyle = '#1a1f2e';
+    ctx.fillRect(x+6, y+12, w-12, h-20);
+    
+    // Suit details
+    ctx.fillStyle = '#2d3748';
+    ctx.fillRect(x+8, y+14, w-16, 3); // collar line
+    ctx.fillRect(x+10, y+18, w-20, 2); // button line
+    ctx.fillRect(x+12, y+22, w-24, 1); // second button line
+    
+    // Very high brown trousers (up to nipples)
+    ctx.fillStyle = '#8b4513'; // brown color
+    ctx.fillRect(x+8, y+16, w-16, h-24); // very high trousers
+    ctx.fillStyle = '#654321'; // darker brown for belt
+    ctx.fillRect(x+8, y+16, w-16, 2); // belt line
+    
+    // Arms with animation - bigger
+    const armY = y + 16 + armSwing;
+    ctx.fillStyle = '#1a1f2e';
+    if (hero.facing > 0) {
+      ctx.fillRect(x+w-6, armY, 8, 26); // right arm
+      ctx.fillRect(x-2, armY, 8, 26);  // left arm
+    } else {
+      ctx.fillRect(x-2, armY, 8, 26);  // left arm
+      ctx.fillRect(x+w-6, armY, 8, 26); // right arm
+    }
+    
+    // Head with better design - bigger
+    ctx.fillStyle = '#f7fafc';
+    ctx.fillRect(x+8, y-12, 26, 20);
+    
+    // Hair
+    ctx.fillStyle = '#2d3748';
+    ctx.fillRect(x+8, y-12, 26, 5);
+    ctx.fillRect(x+6, y-10, 3, 3);
+    ctx.fillRect(x+31, y-10, 3, 3);
+    
+    // Eyes
+    ctx.fillStyle = '#1a202c';
+    ctx.fillRect(x+13, y-4, 3, 3);
+    ctx.fillRect(x+23, y-4, 3, 3);
+    
+    // Mouth (determined by animation)
+    const mouthY = y + 4 + Math.sin(hero.anim * 2) * 0.8;
+    ctx.fillStyle = '#e53e3e';
+    ctx.fillRect(x+18, mouthY, 6, 2);
+    
+    // Tie with better design - bigger
+    ctx.fillStyle = '#e53e3e';
+    ctx.fillRect(x+w/2-2, y+22, 4, 16);
+    ctx.fillStyle = '#c53030';
+    ctx.fillRect(x+w/2-3, y+32, 6, 6);
+    
+    // Briefcase with animation - bigger
+    ctx.fillStyle = '#2d3748';
+    const briefcaseY = y + 28 + step * 0.5;
+    if (hero.facing > 0) {
+      ctx.fillRect(x+w-8, briefcaseY, 12, 16);
+      ctx.fillStyle = '#4a5568';
+      ctx.fillRect(x+w-7, briefcaseY+3, 10, 3);
+    } else {
+      ctx.fillRect(x-4, briefcaseY, 12, 16);
+      ctx.fillStyle = '#4a5568';
+      ctx.fillRect(x-3, briefcaseY+3, 10, 3);
+    }
+    
+    // Legs with walking animation - bigger
+    ctx.fillStyle = '#1a1f2e';
+    const leftLegY = y + h - 16 + step;
+    const rightLegY = y + h - 16 - step;
+    
+    // Left leg
+    ctx.fillRect(x+8, leftLegY, 10, 16);
+    ctx.fillStyle = '#2d3748';
+    ctx.fillRect(x+9, leftLegY+14, 8, 3);
+    
+    // Right leg
+    ctx.fillStyle = '#1a1f2e';
+    ctx.fillRect(x+w-18, rightLegY, 10, 16);
+    ctx.fillStyle = '#2d3748';
+    ctx.fillRect(x+w-17, rightLegY+14, 8, 3);
+    
+    // Shoes - bigger
+    ctx.fillStyle = '#1a202c';
+    ctx.fillRect(x+6, y+h-3, 14, 3);
+    ctx.fillRect(x+w-20, y+h-3, 14, 3);
+  }
+
+  function drawWorker(e){
+    const {x, y, w, h, type, suit, tie, hair, accessories} = e;
+    
+    const isWalking = Math.sin(state.time * 3 + e.x * 0.01) > 0;
+    const stepOffset = isWalking ? Math.sin(state.time * 4 + e.x * 0.01) * 3 : 0;
+    
+    // Shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.fillRect(x+2, y+h-3, w, 4);
+    
+    // Body (suit) - bigger
+    ctx.fillStyle = suit;
+    ctx.fillRect(x+3, y+8, w-6, h-16);
+    
+    // Suit details
+    ctx.fillStyle = '#4a5568';
+    ctx.fillRect(x+4, y+10, w-8, 2); // collar
+    ctx.fillRect(x+5, y+14, w-10, 2); // button line
+    ctx.fillRect(x+6, y+18, w-12, 1); // second button line
+    
+    // Arms - bigger
+    ctx.fillStyle = suit;
+    ctx.fillRect(x-2, y+12, 6, 20);
+    ctx.fillRect(x+w-4, y+12, 6, 20);
+    
+    // Head - bigger
+    ctx.fillStyle = '#f7fafc';
+    ctx.fillRect(x+5, y-8, 18, 16);
+    
+    // Hair - bigger
+    ctx.fillStyle = hair;
+    if (type === 0) {
+      // Short hair
+      ctx.fillRect(x+5, y-8, 18, 4);
+    } else if (type === 1) {
+      // Medium hair
+      ctx.fillRect(x+5, y-8, 18, 5);
+      ctx.fillRect(x+4, y-7, 3, 3);
+      ctx.fillRect(x+19, y-7, 3, 3);
+    } else {
+      // Long hair
+      ctx.fillRect(x+5, y-8, 18, 6);
+      ctx.fillRect(x+3, y-6, 3, 4);
+      ctx.fillRect(x+20, y-6, 3, 4);
+    }
+    
+    // Eyes - bigger
+    ctx.fillStyle = '#1a202c';
+    ctx.fillRect(x+8, y-3, 2, 2);
+    ctx.fillRect(x+14, y-3, 2, 2);
+    
+    // Mouth (different expressions) - bigger
+    ctx.fillStyle = '#e53e3e';
+    if (type === 0) {
+      ctx.fillRect(x+10, y+2, 3, 2); // small mouth
+    } else if (type === 1) {
+      ctx.fillRect(x+9, y+2, 5, 2); // medium mouth
+    } else {
+      ctx.fillRect(x+8, y+2, 7, 2); // wide mouth
+    }
+    
+    // Tie - bigger
+    ctx.fillStyle = tie;
+    ctx.fillRect(x+w/2-2, y+18, 4, 12);
+    ctx.fillStyle = '#c53030';
+    ctx.fillRect(x+w/2-3, y+26, 6, 4);
+    
+    // Legs with walking animation - bigger
+    ctx.fillStyle = suit;
+    const leftLegY = y + h - 14 + stepOffset;
+    const rightLegY = y + h - 14 - stepOffset;
+    
+    // Left leg
+    ctx.fillRect(x+4, leftLegY, 8, 14);
+    ctx.fillStyle = '#2d3748';
+    ctx.fillRect(x+5, leftLegY+12, 6, 3);
+    
+    // Right leg
+    ctx.fillStyle = suit;
+    ctx.fillRect(x+w-12, rightLegY, 8, 14);
+    ctx.fillStyle = '#2d3748';
+    ctx.fillRect(x+w-11, rightLegY+12, 6, 3);
+    
+    // Shoes - bigger
+    ctx.fillStyle = '#1a202c';
+    ctx.fillRect(x+3, y+h-3, 10, 3);
+    ctx.fillRect(x+w-13, y+h-3, 10, 3);
+    
+    // Accessories - bigger
+    if (accessories === 'glasses') {
+      // Glasses
+      ctx.fillStyle = '#4a5568';
+      ctx.fillRect(x+6, y-5, 8, 3);
+      ctx.fillRect(x+12, y-5, 8, 3);
+      ctx.fillRect(x+14, y-4, 2, 2);
+    } else if (accessories === 'mustache') {
+      // Mustache
+      ctx.fillStyle = '#2d3748';
+      ctx.fillRect(x+9, y+3, 6, 2);
+    } else if (accessories === 'beard') {
+      // Beard
+      ctx.fillStyle = '#2d3748';
+      ctx.fillRect(x+8, y+4, 8, 3);
+    }
+  }
+  
+  function drawBoss(boss){
+    const {x, y, w, h, health, maxHealth, name} = boss;
+    
+    // Shadow - bigger for boss
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    ctx.fillRect(x+4, y+h-4, w, 6);
+    
+    // Body (suit) - 3x bigger
+    ctx.fillStyle = '#1a202c';
+    ctx.fillRect(x+8, y+20, w-16, h-40);
+    
+    // Suit details
+    ctx.fillStyle = '#2d3748';
+    ctx.fillRect(x+12, y+24, w-24, 4); // collar
+    ctx.fillRect(x+16, y+32, w-32, 3); // button line
+    ctx.fillRect(x+20, y+40, w-40, 2); // second button line
+    ctx.fillRect(x+24, y+48, w-48, 1); // third button line
+    
+    // Arms - 3x bigger
+    ctx.fillStyle = '#1a202c';
+    ctx.fillRect(x-4, y+24, 12, 36);
+    ctx.fillRect(x+w-8, y+24, 12, 36);
+    
+    // Head - 3x bigger
+    ctx.fillStyle = '#f7fafc';
+    ctx.fillRect(x+16, y-24, 54, 36);
+    
+    // Hair - boss style
+    ctx.fillStyle = '#2d3748';
+    ctx.fillRect(x+16, y-24, 54, 8);
+    ctx.fillRect(x+12, y-20, 6, 6);
+    ctx.fillRect(x+68, y-20, 6, 6);
+    
+    // Eyes - bigger
+    ctx.fillStyle = '#1a202c';
+    ctx.fillRect(x+24, y-12, 6, 6);
+    ctx.fillRect(x+42, y-12, 6, 6);
+    
+    // Mouth - boss expression
+    ctx.fillStyle = '#e53e3e';
+    ctx.fillRect(x+30, y-2, 12, 4);
+    
+    // Tie - bigger
+    ctx.fillStyle = '#e53e3e';
+    ctx.fillRect(x+w/2-4, y+36, 8, 24);
+    ctx.fillStyle = '#c53030';
+    ctx.fillRect(x+w/2-6, y+52, 12, 8);
+    
+    // Legs - 3x bigger
+    ctx.fillStyle = '#1a202c';
+    const leftLegY = y + h - 24;
+    const rightLegY = y + h - 24;
+    
+    // Left leg
+    ctx.fillRect(x+12, leftLegY, 16, 24);
+    ctx.fillStyle = '#2d3748';
+    ctx.fillRect(x+14, leftLegY+20, 12, 4);
+    
+    // Right leg
+    ctx.fillStyle = '#1a202c';
+    ctx.fillRect(x+w-28, rightLegY, 16, 24);
+    ctx.fillStyle = '#2d3748';
+    ctx.fillRect(x+w-26, rightLegY+20, 12, 4);
+    
+    // Shoes - bigger
+    ctx.fillStyle = '#1a202c';
+    ctx.fillRect(x+8, y+h-4, 20, 4);
+    ctx.fillRect(x+w-28, y+h-4, 20, 4);
+    
+    // Name "ANDY" on chest
+    ctx.fillStyle = '#ffd166';
+    ctx.font = 'bold 16px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(name, x + w/2, y + 60);
+    ctx.textAlign = 'left'; // reset alignment
+    
+    // Health bar
+    const barWidth = 80;
+    const barHeight = 8;
+    const barX = x + w/2 - barWidth/2;
+    const barY = y - 40;
+    
+    // Health bar background
+    ctx.fillStyle = '#2d3748';
+    ctx.fillRect(barX, barY, barWidth, barHeight);
+    
+    // Health bar fill
+    const healthPercent = health / maxHealth;
+    ctx.fillStyle = healthPercent > 0.5 ? '#38a169' : healthPercent > 0.25 ? '#d69e2e' : '#e53e3e';
+    ctx.fillRect(barX, barY, barWidth * healthPercent, barHeight);
+    
+    // Health bar border
+    ctx.strokeStyle = '#4a5568';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(barX, barY, barWidth, barHeight);
+  }
+
+  function drawSpeechBubble(cx, y, text){
+    const pad = 6;
+    ctx.font = '14px monospace';
+    const w = ctx.measureText(text).width + pad*2;
+    const x = Math.max(8, Math.min(cx - w/2, W - w - 8));
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.fillRect(x, y-22, w, 22);
+    ctx.fillStyle = '#111';
+    ctx.fillText(text, x+pad, y-6);
+    // tail
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.fillRect(cx-2, y-2, 4, 4);
+  }
+
+  function renderHUD(){
+    // top bar text
+    const s = (n)=> Math.floor(n).toString().padStart(6,'0');
+    ctx.fillStyle = '#0b0c10'; ctx.fillRect(0,0,W,28);
+    ctx.fillStyle = '#7ea9ff'; ctx.font = '14px monospace';
+    ctx.fillText('SCORE ' + s(state.score), 12, 18);
+    ctx.fillStyle = '#9fb2c8'; ctx.fillText('BEST ' + s(state.high), 180, 18);
+    ctx.fillStyle = state.muted ? '#aa5b5b' : '#74d99b';
+    ctx.fillText(state.muted ? 'MUTED' : 'SOUND ON', W-130, 18);
+    
+    // Movement guide in top left
+    drawMovementGuide();
+  }
+  
+  function drawMovementGuide(){
+    const guideX = 12;
+    const guideY = 40;
+    const guideWidth = 200;
+    const guideHeight = 80;
+    
+    // Guide background
+    ctx.fillStyle = 'rgba(11, 12, 16, 0.9)';
+    ctx.fillRect(guideX, guideY, guideWidth, guideHeight);
+    
+    // Guide border
+    ctx.strokeStyle = '#2a2e36';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(guideX, guideY, guideWidth, guideHeight);
+    
+    // Guide title
+    ctx.fillStyle = '#7ea9ff';
+    ctx.font = 'bold 12px monospace';
+    ctx.fillText('CONTROLS', guideX + 8, guideY + 16);
+    
+    // Movement keys
+    ctx.fillStyle = '#cfe3ff';
+    ctx.font = '10px monospace';
+    
+    // Arrow keys
+    ctx.fillText('◄ ► Move Left/Right', guideX + 8, guideY + 32);
+    
+    // Space key
+    ctx.fillText('SPACE Fire Employee', guideX + 8, guideY + 48);
+    
+    // Objective
+    ctx.fillStyle = '#ffd166';
+    ctx.fillText('Fire as many employees as possible!', guideX + 8, guideY + 64);
+    
+    // Key visual indicators
+    drawKeyIndicator(guideX + 140, guideY + 20, '◄', '#4de0ff');
+    drawKeyIndicator(guideX + 160, guideY + 20, '►', '#4de0ff');
+    drawKeyIndicator(guideX + 140, guideY + 40, 'SPACE', '#ff6b6b');
+  }
+  
+  function drawKeyIndicator(x, y, text, color){
+    const keyWidth = text === 'SPACE' ? 40 : 20;
+    const keyHeight = 16;
+    
+    // Key background
+    ctx.fillStyle = '#1b1e24';
+    ctx.fillRect(x, y - keyHeight + 4, keyWidth, keyHeight);
+    
+    // Key border
+    ctx.strokeStyle = '#2a2e36';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x, y - keyHeight + 4, keyWidth, keyHeight);
+    
+    // Key text
+    ctx.fillStyle = color;
+    ctx.font = 'bold 8px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(text, x + keyWidth/2, y - 2);
+    ctx.textAlign = 'left'; // reset alignment
+  }
+
+  // Pause when tab hidden
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && state.running){ toggleRun(); }
+  });
+
+  // Start paused, user presses Play to begin
+  renderHUD();
+})();
+</script>
+</body>
+</html>
